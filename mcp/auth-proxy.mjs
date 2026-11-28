@@ -28,6 +28,16 @@ function tokenURL() {
   return `http://${UP_HOST}:${UP_PORT}/`;
 }
 
+/** 客户端可能带着过期的 ?token=；一律换成引擎当前 token，避免 401 */
+function pathWithToken(rawUrl) {
+  try {
+    const u = new URL(tokenURL());
+    const q = new URL(rawUrl, "http://placeholder");
+    q.searchParams.set("token", u.searchParams.get("token") || "");
+    return q.pathname + (q.search || "");
+  } catch { return rawUrl; }
+}
+
 /** 去引擎换一次会话 cookie（拦下 303，只取 Set-Cookie） */
 async function refreshCookie(force = false) {
   if (!force && cookie && Date.now() - cookieAt < 5 * 60 * 1000) return cookie;
@@ -58,6 +68,11 @@ function upstreamHeaders(req, extraCookie) {
   const origin = `http://${UP_HOST}:${UP_PORT}`;
   if (h.origin) h.origin = origin;
   if (h.referer) h.referer = String(h.referer).replace(`http://127.0.0.1:${LISTEN_PORT}`, origin);
+  // 客户端可能带着旧 token 的 Authorization / x-*-token 头，一律丢掉，只用 cookie
+  delete h.authorization;
+  for (const k of Object.keys(h)) {
+    if (/^x-.*token/i.test(k) || /^dsh-auth/i.test(k)) delete h[k];
+  }
   if (h["x-forwarded-host"]) delete h["x-forwarded-host"];
   if (h["x-forwarded-proto"]) delete h["x-forwarded-proto"];
   if (extraCookie) {
@@ -75,7 +90,7 @@ function upstreamHeaders(req, extraCookie) {
 const server = http.createServer(async (req, res) => {
   await refreshCookie();
   const proxy = http.request(
-    { host: UP_HOST, port: UP_PORT, method: req.method, path: req.url, headers: upstreamHeaders(req, cookie) },
+    { host: UP_HOST, port: UP_PORT, method: req.method, path: pathWithToken(req.url), headers: upstreamHeaders(req, cookie) },
     (up) => {
       if (up.statusCode === 401) {
         // 会话失效（引擎重启）→ 强制重换一次再让客户端重试
