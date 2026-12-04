@@ -1,0 +1,96 @@
+name: build-native-ios
+
+# 为 iOS(arm64) 交叉编译 dsh 引擎需要的原生模块。
+# 背景：@deepseek-ai/dsh 0.2.2-rc.5 依赖的 koffi / node-addon-require-builtin / node-pty
+# 在 npm 上只有 darwin-arm64、linux、win 的预编译，没有 ios-arm64；
+# 直接在手机上 npm i 会因为没有原生绑定而起不来（见 docs/HANDOFF-IOS-FLUTTER.md）。
+#
+# 产物：三个 .node，放到设备 /var/jb/usr/local/lib/dsh/addons/ 后做符号链接
+#      （iOS 沙箱只允许从 /var/jb mmap 可执行页）。
+on:
+  workflow_dispatch:
+    inputs:
+      min_ios:
+        description: Minimum iOS version
+        default: "14.0"
+        required: true
+      engine_version:
+        description: "dsh engine version (@deepseek-ai/dsh) to build natives for"
+        default: "0.2.2-rc.5"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  natives:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Toolchain probe
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          echo "SDK=$(xcrun --sdk iphoneos --show-sdk-path)"
+
+      - name: Build node-pty (iOS arm64)
+        env:
+          MIN_IOS: ${{ inputs.min_ios }}
+        run: |
+          bash build/build-node-pty-ios.sh
+          mkdir -p out
+          cp "$HOME/node-pty-ios/pty.node" out/pty.node
+          ls -la out
+
+      # koffi：上游用 CMake。iOS 需要显式给 sysroot/arch/deployment target。
+      - name: Build koffi (iOS arm64, best effort)
+        continue-on-error: true
+        env:
+          MIN_IOS: ${{ inputs.min_ios }}
+        run: |
+          set -eux
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          git clone --depth 1 https://github.com/Koromix/koffi.git work-koffi
+          cd work-koffi
+          cmake -B build-ios \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="${MIN_IOS}" \
+            -DCMAKE_OSX_SYSROOT="${SDK}" \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-ios --config Release -j "$(sysctl -n hw.ncpu)"
+          find build-ios -name "koffi*.node" -o -name "libkoffi*.a" | head -20
+          mkdir -p ../out
+          Node="$(find build-ios -name 'koffi.node' | head -1 || true)"
+          [ -n "$Node" ] && cp "$Node" ../out/koffi.node || echo "koffi: no .node produced"
+
+      # require-builtin：npm 上只有 darwin-arm64 预编译。这里把 darwin 版改成 iOS 平台号
+      # 并重签名（项目自带的 patch-macho-ios.py 就是干这个的，Node 本体也是这么处理的）。
+      - name: Prepare node-addon-require-builtin (darwin-arm64 -> iOS)
+        env:
+          ENGINE_VERSION: ${{ inputs.engine_version }}
+          MIN_IOS: ${{ inputs.min_ios }}
+        run: |
+          set -eux
+          mkdir -p work-rb && cd work-rb
+          npm pack "@deepseek-ai/dsh@${ENGINE_VERSION}" --silent >/dev/null || true
+          npm pack node-addon-require-builtin-darwin-arm64@0.1.10 --silent
+          tar xzf node-addon-require-builtin-darwin-arm64-*.tgz
+          ls -la package/prebuilt
+          cp package/prebuilt/darwin-arm64-napi-v9.node ../out/require_builtin.node
+          cd ..
+          python3 build/patch-macho-ios.py out/require_builtin.node "${MIN_IOS}" || true
+          file out/require_builtin.node || true
+
+      - name: Upload natives
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsh-natives-ios
+          path: out/
+          if-no-files-found: warn
